@@ -1,0 +1,23 @@
+# Downloaded videos
+downloads/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# CSV/Excel files with real links (avoid committing private data)
+*.csv
+*.xlsx
+*.xls
+*.xlsm
+
+# Keep the sample file
+!sample_links.csv
+
+# OS
+.DS_Store
+Thumbs.db
