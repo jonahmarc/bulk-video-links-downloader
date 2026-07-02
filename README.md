@@ -8,7 +8,7 @@ Downloads a list of Google Drive videos in bulk from a CSV or Excel file. Filena
 - Dependencies:
 
 ```
-pip install gdown pandas openpyxl tqdm
+pip install requests pandas openpyxl tqdm
 ```
 
 ## Usage

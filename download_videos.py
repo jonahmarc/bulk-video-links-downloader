@@ -1,23 +1,26 @@
 """
 Bulk Google Drive Video Downloader
 Reads video links from a CSV or Excel file and downloads them.
-Filenames are taken automatically from Google Drive metadata.
+Filenames are taken automatically from Google Drive response headers.
 
 Required columns in your file (any of these names will work):
   - link / url / video_link / video_url / google_drive_link
 
 Install dependencies:
-  pip install gdown pandas openpyxl tqdm
+  pip install requests pandas openpyxl tqdm
 """
 
 import re
 import sys
 import argparse
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import gdown
+import requests
 import pandas as pd
 from tqdm import tqdm
+
+CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB
 
 
 LINK_COLUMN_ALIASES = {"link", "url", "video_link", "video_url", "google_drive_link"}
@@ -56,7 +59,38 @@ def load_table(file_path: Path) -> pd.DataFrame:
     raise ValueError(f"Unsupported file format: {suffix!r}. Use .csv or .xlsx/.xls.")
 
 
-def download_videos(file_path: Path, output_dir: Path, skip_existing: bool) -> None:
+def _download_one(idx: int, total: int, file_id: str, output_dir: Path) -> bool:
+    # confirm=t bypasses Google's large-file virus-scan warning page
+    url = (
+        "https://drive.usercontent.google.com/download"
+        f"?id={file_id}&export=download&authuser=0&confirm=t"
+    )
+    tqdm.write(f"[{idx}/{total}] Starting  (ID: {file_id})")
+    try:
+        with requests.Session() as session:
+            resp = session.get(url, stream=True, timeout=60,
+                               headers={"User-Agent": "Mozilla/5.0"})
+            resp.raise_for_status()
+
+            # Extract filename from Content-Disposition header
+            cd = resp.headers.get("Content-Disposition", "")
+            match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', cd, re.IGNORECASE)
+            filename = match.group(1).strip().strip('"') if match else file_id
+
+            output_path = output_dir / filename
+            with open(output_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
+                    if chunk:
+                        f.write(chunk)
+
+        tqdm.write(f"[{idx}/{total}] Done      {filename}")
+        return True
+    except Exception as exc:
+        tqdm.write(f"[{idx}/{total}] FAILED    {exc}")
+        return False
+
+
+def download_videos(file_path: Path, output_dir: Path, skip_existing: bool, workers: int) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     df = load_table(file_path)
@@ -64,52 +98,42 @@ def download_videos(file_path: Path, output_dir: Path, skip_existing: bool) -> N
 
     link_col = find_column(columns, LINK_COLUMN_ALIASES)
     if link_col is None:
-        print(
-            f"[ERROR] No link column found. Rename a column to one of: {sorted(LINK_COLUMN_ALIASES)}"
-        )
+        print(f"[ERROR] No link column found. Rename a column to one of: {sorted(LINK_COLUMN_ALIASES)}")
         sys.exit(1)
 
     rows = df.dropna(subset=[link_col])
-    total = len(rows)
-    print(f"Found {total} link(s) in '{link_col}' column.\n")
 
-    success, skipped, failed = 0, 0, 0
+    # Build list of (idx, file_id), skipping unparseable URLs up front
+    jobs: list[tuple[int, str]] = []
+    bad = 0
+    for i, (_, row) in enumerate(rows.iterrows(), start=1):
+        file_id = extract_file_id(str(row[link_col]).strip())
+        if file_id:
+            jobs.append((i, file_id))
+        else:
+            print(f"[SKIP] Cannot parse file ID from: {row[link_col]}")
+            bad += 1
 
-    for idx, (_, row) in enumerate(tqdm(rows.iterrows(), total=total, desc="Downloading"), start=1):
-        url = str(row[link_col]).strip()
-        file_id = extract_file_id(url)
+    total = len(jobs)
+    print(f"Found {total} downloadable link(s) (skipped {bad} unparseable). Workers: {workers}\n")
 
-        if not file_id:
-            tqdm.write(f"\n[{idx}/{total}] Skipping — cannot parse file ID from: {url}")
-            failed += 1
-            continue
+    success = 0
+    failed = bad
 
-        if skip_existing:
-            # gdown resolves the real filename via a HEAD request before downloading,
-            # but to avoid that extra round-trip we check after download instead.
-            pass
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(_download_one, idx, total, file_id, output_dir): idx
+            for idx, file_id in jobs
+        }
+        with tqdm(total=total, desc="Overall", unit="file") as pbar:
+            for future in as_completed(futures):
+                if future.result():
+                    success += 1
+                else:
+                    failed += 1
+                pbar.update(1)
 
-        download_url = f"https://drive.google.com/uc?id={file_id}&export=download"
-        tqdm.write(f"[{idx}/{total}] Downloading (ID: {file_id})")
-
-        try:
-            # Passing the directory lets gdown use the filename from Google Drive metadata.
-            saved_path = gdown.download(
-                download_url,
-                str(output_dir) + "/",
-                quiet=False,
-            )
-            if saved_path:
-                tqdm.write(f"  Saved as: {Path(saved_path).name}")
-                success += 1
-            else:
-                tqdm.write("  [FAILED] gdown returned no output path.")
-                failed += 1
-        except Exception as exc:
-            tqdm.write(f"  [FAILED] {exc}")
-            failed += 1
-
-    print(f"\nDone. Success: {success} | Skipped: {skipped} | Failed: {failed}")
+    print(f"\nDone. Success: {success} | Failed: {failed}")
     print(f"Files saved to: {output_dir.resolve()}")
 
 
@@ -127,6 +151,12 @@ def main() -> None:
         type=Path,
         default=None,
         help="Directory to save downloaded videos. Prompted interactively if not given.",
+    )
+    parser.add_argument(
+        "-w", "--workers",
+        type=int,
+        default=5,
+        help="Number of parallel downloads (default: 5).",
     )
     parser.add_argument(
         "--no-skip",
@@ -152,6 +182,7 @@ def main() -> None:
         file_path=args.input_file,
         output_dir=output_dir,
         skip_existing=not args.no_skip,
+        workers=args.workers,
     )
 
 
