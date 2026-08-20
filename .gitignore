@@ -21,3 +21,7 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# Google OAuth credentials (never commit these)
+client_secret.json
+token.json
